@@ -7,6 +7,9 @@ import (
 	"os/signal"
 
 	"github.com/factbed/cli/internal/cli"
+
+	// Certificates for a system that has none, such as the node:24-slim image
+	_ "golang.org/x/crypto/x509roots/fallback"
 )
 
 // version is set by the release build.
