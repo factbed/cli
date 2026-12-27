@@ -52,12 +52,24 @@ factbed set customer.northwind#renewal_date 2027-06-01 --if-version 1 --source "
 
 ## In scripts
 
-Every command takes `--json`. The answer goes to standard output, and an error to standard error as JSON with a `code`.
+Every command takes `--json`. The answer goes to standard output, and an error to standard error as JSON with a `code` and a `detail`.
+
+The `code` is the API's, such as `not_found` or `version_conflict`. These come from the command itself:
+
+| `code` | Meaning |
+|---|---|
+| `unreachable` | The API didn't answer, or its answer broke off. A change may have been saved all the same |
+| `bad_answer` | The answer wasn't from the Factbed API, or this version can't read it |
+| `interrupted` | It was stopped, for example with Ctrl-C. A change may have been saved all the same |
+| `input_failed` | The value couldn't be read from standard input |
+| `output_failed` | The command ran, but its output couldn't be written |
+
+A mistake in the command is `invalid_input`, and a missing key is `unauthorized`, as in the API.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | It worked. A search that finds nothing is 0 too |
-| 1 | The network or the server failed, or it is calling too fast |
+| 1 | The network or the server failed, it is calling too fast, or the output couldn't be written |
 | 2 | The command, or a value in it, can't be right |
 | 3 | There is no such doc or fact, or the fact was retired |
 | 4 | Nothing was saved, because of what is there: a fact at another version, a retired fact, or a doc with that name |

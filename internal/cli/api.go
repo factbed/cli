@@ -73,11 +73,11 @@ type client struct {
 func newClient(env Env) (*client, error) {
 	key := strings.TrimSpace(env.Getenv("FACTBED_KEY"))
 	if key == "" {
-		return nil, &failure{exitAuth, "FACTBED_KEY is not set. Create an API key in the dashboard, then: export FACTBED_KEY=fb_live_…"}
+		return nil, &failure{exitAuth, "unauthorized", "FACTBED_KEY is not set. Create an API key in the dashboard, then: export FACTBED_KEY=fb_live_…"}
 	}
 	// net/http would refuse it too, with an error that says less
 	if strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r > '~' }) {
-		return nil, &failure{exitAuth, "FACTBED_KEY has a character that no API key has. Copy the key again."}
+		return nil, &failure{exitAuth, "unauthorized", "FACTBED_KEY has a character that no API key has. Copy the key again."}
 	}
 	base := strings.TrimRight(cmp.Or(env.Getenv("FACTBED_API_URL"), defaultURL), "/")
 	u, err := url.Parse(base)
@@ -87,10 +87,18 @@ func newClient(env Env) (*client, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && isLocal(u.Hostname())) {
 		return nil, usageError("FACTBED_API_URL must start with https://, or anyone on the way could read the key.")
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if u.Scheme == "http" {
+		// Without encryption the key mustn't leave this computer, neither
+		// through a proxy nor because of what a DNS server says .localhost is
+		transport.Proxy = nil
+		transport.DialContext = dialLocal
+	}
 	return &client{
 		base: base, key: key, version: env.Version, wait: env.Wait,
 		http: &http.Client{
-			Timeout: 60 * time.Second, // the server gives up after 30
+			Transport: transport,
+			Timeout:   60 * time.Second, // the server gives up after 30
 			// The API never redirects, and the key mustn't go anywhere else
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -100,6 +108,25 @@ func newClient(env Env) (*client, error) {
 func isLocal(host string) bool {
 	ip := net.ParseIP(host)
 	return host == "localhost" || strings.HasSuffix(host, ".localhost") || ip != nil && ip.IsLoopback()
+}
+
+// dialLocal connects to this computer, whatever local name the address has.
+func dialLocal(ctx context.Context, network, address string) (net.Conn, error) {
+	var d net.Dialer
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if net.ParseIP(host) != nil {
+		return d.DialContext(ctx, network, address)
+	}
+	conn, err := d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		if conn, err6 := d.DialContext(ctx, network, net.JoinHostPort("::1", port)); err6 == nil {
+			return conn, nil
+		}
+	}
+	return conn, err
 }
 
 // call sends a request and returns the body of the answer, or a *problem if
@@ -131,18 +158,21 @@ func (c *client) call(ctx context.Context, method, path string, body any, versio
 		res, err := c.http.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, &failure{exitError, "Stopped."}
+				return nil, errStopped
 			}
 			var cause *url.Error
 			if errors.As(err, &cause) {
 				err = cause.Err
 			}
-			return nil, &failure{exitError, fmt.Sprintf("Can't reach %s: %v", req.URL.Host, err)}
+			return nil, &failure{exitError, failUnreachable, fmt.Sprintf("Can't reach %s: %v", req.URL.Host, err)}
 		}
 		answer, err := io.ReadAll(io.LimitReader(res.Body, maxAnswer))
 		res.Body.Close()
+		if ctx.Err() != nil {
+			return nil, errStopped
+		}
 		if err != nil {
-			return nil, &failure{exitError, fmt.Sprintf("The answer from %s broke off: %v", req.URL.Host, err)}
+			return nil, &failure{exitError, failUnreachable, fmt.Sprintf("The answer from %s broke off: %v", req.URL.Host, err)}
 		}
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
 			return answer, nil
@@ -151,7 +181,7 @@ func (c *client) call(ctx context.Context, method, path string, body any, versio
 			seconds, err := strconv.Atoi(res.Header.Get("Retry-After"))
 			if wait := time.Duration(seconds) * time.Second; err == nil && seconds > 0 && wait <= maxWait {
 				if c.wait(ctx, wait) != nil {
-					return nil, &failure{exitError, "Stopped."}
+					return nil, errStopped
 				}
 				continue
 			}
@@ -159,7 +189,7 @@ func (c *client) call(ctx context.Context, method, path string, body any, versio
 		p := &problem{raw: answer}
 		if json.Unmarshal(answer, p) != nil || p.Code == "" {
 			// Not from the API: a proxy on the way, or a wrong address
-			return nil, &failure{exitError, fmt.Sprintf("%s answered %s, which isn't an answer of the Factbed API.", req.URL.Host, res.Status)}
+			return nil, &failure{exitError, failBadAnswer, fmt.Sprintf("%s answered %s, which isn't an answer of the Factbed API.", req.URL.Host, res.Status)}
 		}
 		return nil, p
 	}
@@ -205,4 +235,4 @@ func (c *client) pages(ctx context.Context, path, key string) (map[string]json.R
 	}
 }
 
-var errUnreadable = &failure{exitError, "The API sent something this version can't read. Is there a newer one? https://github.com/factbed/cli/releases"}
+var errUnreadable = &failure{exitError, failBadAnswer, "The API sent something this version can't read. Is there a newer one? https://github.com/factbed/cli/releases"}

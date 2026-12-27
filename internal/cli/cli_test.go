@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -125,6 +126,8 @@ func TestWithoutTheAPI(t *testing.T) {
 		{"set", "a#b", "v", "--item", "i", "--source", "s"}, {"set", "a#b", "-5", "--source", "s"},
 		{"set", "a#b", "v", "--source", "s", "--if-version", "0"}, {"set", "a#b", "v", "--source", "s", "--if-version", "3x"},
 		{"search"}, {"search", " "}, {"docs", "a", "b"}, {"docs", "a#b"}, {"docs", ""}, {"create-doc", "a"},
+		{"search", "x", "--doc", ""}, {"search", "x", "--doc= "},
+		{"set", "a#b", "v", "--source", "s", "--dated", ""}, {"set", "a#b", "v", "--source", "s", "--kind="},
 	} {
 		if r := run(t, args, nil); r.code != exitUsage || r.out != "" || r.errs == "" {
 			t.Errorf("%q: got %d, %q, %q", args, r.code, r.out, r.errs)
@@ -324,4 +327,129 @@ func TestOtherFailures(t *testing.T) {
 			return map[string]string{"FACTBED_KEY": testKey, "FACTBED_API_URL": "http://127.0.0.1:1"}[name]
 		}
 	}).check(t, exitError, "", "Can't reach 127.0.0.1:1")
+}
+
+func TestFailuresAsJSON(t *testing.T) {
+	get := []string{"get", northwind, "--json"}
+	address := func(key, address string) func(*Env) {
+		return func(e *Env) {
+			e.Getenv = func(name string) string {
+				return map[string]string{"FACTBED_KEY": key, "FACTBED_API_URL": address}[name]
+			}
+		}
+	}
+	for _, test := range []struct {
+		args    []string
+		change  func(*Env)
+		answers []answer
+		exit    int
+		code    string
+	}{
+		{get, address("", ""), nil, exitAuth, "unauthorized"},
+		{get, address(testKey, "http://127.0.0.1:1"), nil, exitError, "unreachable"},
+		{get, nil, []answer{{status: 502, body: "<html>"}}, exitError, "bad_answer"},
+		{get, nil, []answer{{status: 200, body: "<html>"}}, exitError, "bad_answer"},
+		{get, nil, []answer{{status: 200, body: retired}}, exitNotFound, "fact_retired"},
+		{[]string{"get", "--json"}, nil, nil, exitUsage, "invalid_input"},
+		{[]string{"get", "a#b", "--nope", "--json"}, nil, nil, exitUsage, "invalid_input"},
+		{[]string{"get", "a#\xff", "--json"}, nil, nil, exitUsage, "invalid_input"},
+		{[]string{"nope", "--json"}, nil, nil, exitUsage, "invalid_input"},
+	} {
+		r := run(t, test.args, test.change, test.answers...)
+		var got struct{ Code, Detail string }
+		if err := json.Unmarshal([]byte(r.errs), &got); err != nil || r.code != test.exit || got.Code != test.code || got.Detail == "" {
+			t.Errorf("%q: got %d, %s", test.args, r.code, r.errs)
+		}
+	}
+	// After -- it is a value
+	if r := run(t, []string{"get", "--nope", "--", "--json"}, nil); !strings.HasPrefix(r.errs, "factbed: ") {
+		t.Errorf("got %s", r.errs)
+	}
+}
+
+func TestAnswersFromSomethingElse(t *testing.T) {
+	for _, args := range [][]string{
+		{"search", "x"}, {"docs"}, {"get", "a#b"}, {"set", "a#b", "v", "--source", "s"},
+		{"create-doc", "a.b", "--title", "T", "--description", "D"},
+	} {
+		for _, body := range []string{"<html>login</html>", "{}", "null"} {
+			run(t, args, nil, answer{status: 200, body: body}).check(t, exitError, "", "can't read")
+			run(t, append(args, "--json"), nil, answer{status: 200, body: body}).check(t, exitError, "", "bad_answer")
+		}
+	}
+}
+
+func TestStopWhileReadingInput(t *testing.T) {
+	in, open := io.Pipe()
+	defer open.Close()
+	ctx, stop := context.WithCancel(context.Background())
+	var errs bytes.Buffer
+	env := Env{Stdin: in, Stdout: io.Discard, Stderr: &errs, Getenv: func(string) string { return "" }}
+	done := make(chan int, 1)
+	go func() { done <- Run(ctx, []string{"set", "a#b", "-", "--source", "s"}, env) }()
+	stop()
+	select {
+	case code := <-done:
+		if code != exitError || errs.String() != "factbed: Stopped.\n" {
+			t.Errorf("got %d, %s", code, errs.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("it still waits for input")
+	}
+}
+
+type fullDisk struct{}
+
+func (fullDisk) Write([]byte) (int, error) { return 0, errors.New("no space left") }
+
+func TestOutputThatCantBeWritten(t *testing.T) {
+	full := func(e *Env) { e.Stdout = fullDisk{} }
+	ok := answer{status: 200, body: renewal}
+	run(t, []string{"get", northwind}, full, ok).check(t, exitError, "", "no space left")
+	run(t, []string{"get", northwind, "--json"}, full, ok).check(t, exitError, "", `"output_failed"`)
+	run(t, []string{"help"}, full).check(t, exitError, "", "no space left")
+}
+
+func TestLocalAddress(t *testing.T) {
+	// No DNS server is asked where .localhost is
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, renewal) }))
+	defer server.Close()
+	_, port, _ := strings.Cut(strings.TrimPrefix(server.URL, "http://"), ":")
+	for _, test := range []struct {
+		address string
+		proxy   bool
+	}{
+		{"http://branch.localhost:" + port, false}, {"http://localhost:" + port, false}, {server.URL, false},
+		{"https://api.factbed.io/v1", true},
+	} {
+		env := Env{Getenv: func(name string) string {
+			return map[string]string{"FACTBED_KEY": testKey, "FACTBED_API_URL": test.address}[name]
+		}}
+		api, err := newClient(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := api.http.Transport.(*http.Transport).Proxy != nil; got != test.proxy {
+			t.Errorf("%s: uses a proxy: %v, want %v", test.address, got, test.proxy)
+		}
+		if test.proxy {
+			continue
+		}
+		if _, err := api.call(context.Background(), "GET", factPath(northwind), nil, 0); err != nil {
+			t.Errorf("%s: %v", test.address, err)
+		}
+	}
+}
+
+func TestJSONCantControlTheTerminal(t *testing.T) {
+	const text = "a\u009b31mb\u202ec\u007f é"
+	body := `{"name":"a#b","kind":"paragraph","value":"x","text":"` + text + `","version":1,"source":"s","dated":null}`
+	r := run(t, []string{"get", "a#b", "--json"}, nil, answer{status: 200, body: body})
+	var got fact
+	if err := json.Unmarshal([]byte(r.out), &got); err != nil || got.Text != text {
+		t.Errorf("the text changed: %q", got.Text)
+	}
+	if strings.ContainsFunc(r.out, controls) || !strings.Contains(r.out, `a\u009b31mb\u202ec\u007f é`) {
+		t.Errorf("got %q", r.out)
+	}
 }

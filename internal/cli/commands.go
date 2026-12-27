@@ -53,7 +53,7 @@ func get(ctx context.Context, c *call) error {
 		c.print(c.Stdout, answer)
 	}
 	if f.Status == "retired" {
-		return &failure{exitNotFound, retiredText(f)}
+		return &failure{exitNotFound, "fact_retired", retiredText(f)}
 	}
 	if !c.json {
 		c.showValue(f)
@@ -105,8 +105,8 @@ func set(ctx context.Context, c *call) error {
 	var version int
 	args, err := c.parse(func(f *flag.FlagSet) {
 		f.StringVar(&body.Source, "source", "", "")
-		f.StringVar(&body.Dated, "dated", "", "")
-		f.StringVar(&body.Kind, "kind", "", "")
+		filled(f, "dated", &body.Dated)
+		filled(f, "kind", &body.Kind)
 		f.Var(&list, "item", "")
 		f.Func("if-version", "", func(s string) error {
 			if _, err := fmt.Sscanf(s, "%d", &version); err != nil || fmt.Sprint(version) != s || version < 1 {
@@ -137,9 +137,9 @@ func set(ctx context.Context, c *call) error {
 			body.Kind = "list" // ignored if the fact exists
 		}
 	case args[1] == "-":
-		data, err := io.ReadAll(io.LimitReader(c.Stdin, 1<<20))
+		data, err := readInput(ctx, c.Stdin)
 		if err != nil {
-			return fmt.Errorf("reading the value: %w", err)
+			return err
 		}
 		if !utf8.Valid(data) {
 			return errNotText
@@ -173,6 +173,27 @@ func set(ctx context.Context, c *call) error {
 	return nil
 }
 
+// readInput reads all of in, unless ctx ends first: main catches Ctrl-C, so
+// nothing else would stop a read that waits for someone to type.
+func readInput(ctx context.Context, in io.Reader) ([]byte, error) {
+	var data []byte
+	var err error
+	done := make(chan struct{})
+	go func() {
+		data, err = io.ReadAll(io.LimitReader(in, 1<<20))
+		close(done)
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, errStopped
+	case <-done:
+	}
+	if err != nil {
+		return nil, &failure{exitError, failInput, fmt.Sprintf("The value couldn't be read: %v", err)}
+	}
+	return data, nil
+}
+
 // explainSet puts a refused write in terms of the flags.
 func (c *call) explainSet(err error, name, kind string) error {
 	var p *problem
@@ -183,9 +204,9 @@ func (c *call) explainSet(err error, name, kind string) error {
 	switch p.Code {
 	case "not_found":
 		if strings.Contains(p.Detail, "If-Match") {
-			return &failure{exitNotFound, fmt.Sprintf("There is no fact %s yet. To create it, leave out --if-version and give its --kind: paragraph, list or date.", name)}
+			return &failure{exitNotFound, p.Code, fmt.Sprintf("There is no fact %s yet. To create it, leave out --if-version and give its --kind: paragraph, list or date.", name)}
 		}
-		return &failure{exitNotFound, fmt.Sprintf("%s Create it first: factbed create-doc %s --title \"…\" --description \"…\"", p.Detail, doc)}
+		return &failure{exitNotFound, p.Code, fmt.Sprintf("%s Create it first: factbed create-doc %s --title \"…\" --description \"…\"", p.Detail, doc)}
 	case "invalid_input":
 		if strings.HasPrefix(p.Detail, "kind:") {
 			if kind == "" {
@@ -199,13 +220,13 @@ func (c *call) explainSet(err error, name, kind string) error {
 			return err
 		}
 		if p.Code == "fact_retired" {
-			return &failure{exitConflict, retiredText(f) + " Nothing was saved. It has to be restored before it can change."}
+			return &failure{exitConflict, p.Code, retiredText(f) + " Nothing was saved. It has to be restored before it can change."}
 		}
 		why := "This fact already exists"
 		if p.Code == "version_conflict" {
 			why = "This fact isn't at the version you gave"
 		}
-		return &failure{exitConflict, fmt.Sprintf("%s, so nothing was saved. It says now:\n\n%s\n%s\n\nTo replace that, run this again with --if-version %d.",
+		return &failure{exitConflict, p.Code, fmt.Sprintf("%s, so nothing was saved. It says now:\n\n%s\n%s\n\nTo replace that, run this again with --if-version %d.",
 			why, indent(clean(f.Text)), indent(details(f)), f.Version)}
 	}
 	return err
@@ -227,7 +248,7 @@ func search(ctx context.Context, c *call) error {
 		Query string `json:"query"`
 		Doc   string `json:"doc,omitempty"`
 	}{}
-	args, err := c.parse(func(f *flag.FlagSet) { f.StringVar(&body.Doc, "doc", "", "") })
+	args, err := c.parse(func(f *flag.FlagSet) { filled(f, "doc", &body.Doc) })
 	if err != nil {
 		return err
 	}
@@ -242,10 +263,6 @@ func search(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
-	if c.json {
-		c.print(c.Stdout, answer)
-		return nil
-	}
 	var found struct {
 		Docs []struct {
 			Name  string `json:"name"`
@@ -258,8 +275,12 @@ func search(ctx context.Context, c *call) error {
 			} `json:"facts"`
 		} `json:"docs"`
 	}
-	if json.Unmarshal(answer, &found) != nil {
+	if json.Unmarshal(answer, &found) != nil || found.Docs == nil {
 		return errUnreadable
+	}
+	if c.json {
+		c.print(c.Stdout, answer)
+		return nil
 	}
 	if len(found.Docs) == 0 {
 		fmt.Fprintln(c.Stderr, "Nothing matches.")
@@ -404,11 +425,17 @@ func createDoc(ctx context.Context, c *call) error {
 	if err != nil {
 		return err
 	}
+	var created struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(answer, &created) != nil || created.Name == "" {
+		return errUnreadable
+	}
 	if c.json {
 		c.print(c.Stdout, answer)
 		return nil
 	}
-	c.line(c.green("✓") + " Created " + clean(body.Name))
+	c.line(c.green("✓") + " Created " + clean(created.Name))
 	return nil
 }
 

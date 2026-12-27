@@ -52,16 +52,29 @@ func System(version string) Env {
 	}
 }
 
-// failure is an error in words for the user, with its exit code.
+// failure is an error in words for the user, with its exit code. For --json it
+// has a name too: one of the API's codes if that fits, or one of those below.
 type failure struct {
 	code    int
+	name    string
 	message string
 }
+
+// Names of what goes wrong without an answer of the API. README.md lists them.
+const (
+	failUnreachable = "unreachable" // no answer, or only a part of one
+	failBadAnswer   = "bad_answer"  // not from the API, or not one we can read
+	failInterrupted = "interrupted"
+	failInput       = "input_failed"
+	failOutput      = "output_failed"
+)
+
+var errStopped = &failure{exitError, failInterrupted, "Stopped."}
 
 func (f *failure) Error() string { return f.message }
 
 func usageError(format string, args ...any) error {
-	return &failure{exitUsage, fmt.Sprintf(format, args...)}
+	return &failure{exitUsage, "invalid_input", fmt.Sprintf(format, args...)}
 }
 
 const usage = `Factbed: the facts your team and its agents rely on.
@@ -97,6 +110,33 @@ var commands = map[string]command{
 // Run runs the command in args, which don't have the program's name, and
 // returns its exit code.
 func Run(ctx context.Context, args []string, env Env) int {
+	out := &output{to: env.Stdout}
+	env.Stdout = out
+	code := dispatch(ctx, args, env)
+	if out.err != nil && code == exitOK {
+		c := &call{Env: env, json: asksForJSON(args)}
+		return c.report(&failure{exitError, failOutput, fmt.Sprintf("The command ran, but its output couldn't be written: %v", out.err)})
+	}
+	return code
+}
+
+// output keeps the first error of writing to it, so that a full disk doesn't
+// look like success.
+type output struct {
+	to  io.Writer
+	err error
+}
+
+func (o *output) Write(data []byte) (int, error) {
+	if o.err != nil {
+		return 0, o.err
+	}
+	n, err := o.to.Write(data)
+	o.err = err
+	return n, err
+}
+
+func dispatch(ctx context.Context, args []string, env Env) int {
 	if len(args) == 0 {
 		fmt.Fprint(env.Stderr, usage)
 		return exitUsage
@@ -116,12 +156,13 @@ func Run(ctx context.Context, args []string, env Env) int {
 		fmt.Fprintln(env.Stdout, "factbed "+env.Version)
 		return exitOK
 	}
+	c := &call{Env: env, name: name, args: args}
 	cmd, ok := commands[name]
 	if !ok {
-		fmt.Fprintf(env.Stderr, "factbed: there is no command %q. Run factbed help to see them all.\n", name)
-		return exitUsage
+		c.json = asksForJSON(args)
+		return c.report(usageError("There is no command %q. Run factbed help to see them all.", name))
 	}
-	c := &call{Env: env, name: name, usage: cmd.usage, args: args}
+	c.usage = cmd.usage
 	err := cmd.run(ctx, c)
 	if errors.Is(err, errHelp) {
 		fmt.Fprint(env.Stdout, cmd.usage)
