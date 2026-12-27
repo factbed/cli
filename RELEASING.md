@@ -1,6 +1,6 @@
 # Releasing
 
-A version tag on `main` is a release:
+A version tag on `main` is a release. A tag on any other commit fails:
 
 ```bash
 git tag -a v1.2.3 -m "What is new, in a sentence."
@@ -24,10 +24,13 @@ go run ./release v1.2.3   # writes dist/
 each one is published by hand, from the tag of a release that is on GitHub:
 
 ```bash
-go run ./release v1.2.3
-curl -sL https://github.com/factbed/cli/releases/download/v1.2.3/checksums.txt | diff - dist/checksums.txt
-npm/publish.sh
+go run ./release v1.2.3 &&
+  curl -fsSL https://github.com/factbed/cli/releases/download/v1.2.3/checksums.txt | diff - dist/checksums.txt &&
+  npm/publish.sh
 ```
+
+It publishes only if the files are the ones on GitHub: a version on npm can't be
+replaced.
 
 Then make `release.yml` in `factbed/cli` the
 [trusted publisher](https://docs.npmjs.com/trusted-publishers) of all seven

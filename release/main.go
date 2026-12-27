@@ -5,7 +5,8 @@
 //	go run ./release v1.2.3
 //
 // It publishes nothing. The same commit gives the same files on any computer,
-// and none of them has a name or a path from the computer it ran on.
+// so it only runs with the Go version in go.mod, and none of the files has a
+// name or a path from the computer it ran on.
 package main
 
 import (
@@ -20,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"text/template"
 	"time"
@@ -62,6 +64,8 @@ var fileDate = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
 
 var versionTag = regexp.MustCompile(`^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$`)
 
+var toolchainLine = regexp.MustCompile(`(?m)^toolchain (\S+)$`)
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "release:", err)
@@ -74,9 +78,22 @@ func run(args []string) error {
 		return fmt.Errorf("usage: go run ./release v1.2.3")
 	}
 	version := strings.TrimPrefix(args[0], "v")
-	license, err := os.ReadFile("LICENSE")
+	gomod, err := os.ReadFile("go.mod")
 	if err != nil {
 		return fmt.Errorf("run this at the top of the repo: %w", err)
+	}
+	toolchain := toolchainLine.FindSubmatch(gomod)
+	if toolchain == nil {
+		return fmt.Errorf("go.mod has no toolchain line")
+	}
+	// A newer Go than the one in go.mod is used as it is, and both its compiler
+	// and its compression can give other files
+	if want := string(toolchain[1]); runtime.Version() != want {
+		return fmt.Errorf("this is %s, and a release needs %s: GOTOOLCHAIN=%s go run ./release %s", runtime.Version(), want, want, args[0])
+	}
+	license, err := os.ReadFile("LICENSE")
+	if err != nil {
+		return err
 	}
 	readme, err := os.ReadFile("README.md")
 	if err != nil {
@@ -166,7 +183,10 @@ func build(p platform, version string) ([]byte, error) {
 	// Without -trimpath the binary would have this computer's folders in it
 	cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false",
 		"-ldflags", "-s -w -X main.version="+version, "-o", out, "./cmd/factbed")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+p.goos, "GOARCH="+p.goarch, "GOFLAGS=")
+	// The rest are settings of this computer that would change the binary
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+p.goos, "GOARCH="+p.goarch,
+		"GOTOOLCHAIN="+runtime.Version(), "GOENV=off", "GOWORK=off", "GOFLAGS=",
+		"GOAMD64=v1", "GOARM64=v8.0", "GOEXPERIMENT=", "GOFIPS140=off")
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("building for %s/%s: %w", p.goos, p.goarch, err)

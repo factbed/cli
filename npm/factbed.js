@@ -3,7 +3,8 @@
 // npm installs only the one that fits this computer.
 "use strict";
 
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
+const { constants } = require("node:os");
 
 const name = `@factbed/cli-${process.platform}-${process.arch}`;
 const file = process.platform === "win32" ? "factbed.exe" : "factbed";
@@ -19,13 +20,25 @@ try {
   process.exit(1);
 }
 
-const result = spawnSync(binary, process.argv.slice(2), { stdio: "inherit" });
-if (result.error) {
-  console.error(`factbed: ${result.error.message}`);
+// Whoever stops this script means the binary. On Windows the console tells the
+// binary itself, and a signal from here would end it at once.
+const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+for (const signal of signals) {
+  process.on(signal, () => {
+    if (process.platform !== "win32") child.kill(signal);
+  });
+}
+
+const child = spawn(binary, process.argv.slice(2), { stdio: "inherit" });
+child.on("error", (error) => {
+  console.error(`factbed: ${error.message}`);
   process.exit(1);
-}
-if (result.signal) {
-  process.kill(process.pid, result.signal);
-} else {
-  process.exit(result.status);
-}
+});
+child.on("exit", (code, signal) => {
+  if (!signal) process.exit(code);
+  // End the way the binary did. The exit code is for a signal that Node
+  // ignores, such as SIGPIPE.
+  process.exitCode = 128 + constants.signals[signal];
+  for (const name of signals) process.removeAllListeners(name);
+  process.kill(process.pid, signal);
+});
