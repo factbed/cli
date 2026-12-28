@@ -5,16 +5,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# npm takes a package at once, but it can be minutes before anyone can download
-# it. The launcher needs the others, so it waits for them: without its binary it
-# would install and then not run.
+# npm takes a package at once, but it can be minutes before anyone can install it.
+# The launcher needs the others, so it waits for them: without its binary it would
+# install and then not run. npm looks a version up in the package's listing before
+# it downloads the file, so both have to be there.
 wait_for() {
-  local url="https://registry.npmjs.org/$1/-/${1#@factbed/}-$2.tgz"
+  local registry=https://registry.npmjs.org
+  local file="$registry/$1/-/${1#@factbed/}-$2.tgz" listing="$registry/${1/\//%2f}"
   for _ in {1..120}; do
-    if curl -fsS -o /dev/null "$url" 2>/dev/null; then return; fi
+    if curl -fsS -o /dev/null "$file" 2>/dev/null &&
+      curl -fsS "$listing" 2>/dev/null | node -e '
+        const { versions } = JSON.parse(require("fs").readFileSync(0, "utf8"))
+        process.exit(process.argv[1] in versions ? 0 : 1)
+      ' "$2" 2>/dev/null; then return; fi
     sleep 10
   done
-  echo "$1 $2 can't be downloaded after 20 minutes. Run this again later." >&2
+  echo "$1 $2 can't be installed after 20 minutes. Run this again later." >&2
   exit 1
 }
 
@@ -26,8 +32,11 @@ for dir in dist/npm/cli-* dist/npm/cli; do
     continue
   fi
   if [[ "$dir" == dist/npm/cli ]]; then
-    echo "Waiting until the other packages can be downloaded"
+    echo "Waiting until the other packages can be installed"
     for other in dist/npm/cli-*; do wait_for "@factbed/$(basename "$other")" "$version"; done
+    # Copies of the old listings are served for up to 5 minutes (max-age=300)
+    echo "Waiting 5 more minutes, until no old listing is left"
+    sleep 300
   fi
   tag=latest
   if [[ "$version" == *-* ]]; then tag=next; fi
