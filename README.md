@@ -58,7 +58,7 @@ The `code` is the API's, such as `not_found` or `version_conflict`. These come f
 |---|---|
 | `unreachable` | The API didn't answer, or its answer broke off. A change may have been saved all the same |
 | `bad_answer` | The answer wasn't from the Factbed API, or this version can't read it |
-| `interrupted` | It was stopped, for example with Ctrl-C. A change may have been saved all the same |
+| `interrupted` | It was stopped, with Ctrl-C or SIGTERM. A change may have been saved all the same |
 | `input_failed` | The value couldn't be read from standard input |
 | `output_failed` | The command ran, but its output couldn't be written |
 
