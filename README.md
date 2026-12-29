@@ -2,8 +2,6 @@
 
 Read, write and search your [Factbed](https://factbed.io) facts from the terminal, a script or a CI job.
 
-> The first release isn't out yet, so the install steps don't work today.
-
 ## Install
 
 ```bash
