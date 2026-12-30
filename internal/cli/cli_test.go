@@ -125,6 +125,7 @@ func TestWithoutTheAPI(t *testing.T) {
 		{"set", "a#b", "--source", "s"}, {"set", "a#b", "v"}, {"set", "a#b", "v", "w", "--source", "s"},
 		{"set", "a#b", "v", "--item", "i", "--source", "s"}, {"set", "a#b", "-5", "--source", "s"},
 		{"set", "a#b", "v", "--source", "s", "--if-version", "0"}, {"set", "a#b", "v", "--source", "s", "--if-version", "3x"},
+		{"delete"}, {"delete", "a.b"}, {"delete", "a#b", "--if-version", "0"}, {"delete", "a#b", "2"}, {"restore-deleted"}, {"restore-deleted", "a#b", "--if-version", "1"},
 		{"search"}, {"search", " "}, {"docs", "a", "b"}, {"docs", "a#b"}, {"docs", ""}, {"create-doc", "a"},
 		{"search", "x", "--doc", ""}, {"search", "x", "--doc= "},
 		{"set", "a#b", "v", "--source", "s", "--dated", ""}, {"set", "a#b", "v", "--source", "s", "--kind="},
@@ -239,6 +240,9 @@ func TestSetRefused(t *testing.T) {
 		{[]string{"--if-version", "2"}, problemBody(409, "version_conflict", "d", renewal), exitConflict,
 			[]string{"isn't at the version", "2027-03-01", "--if-version 4"}},
 		{nil, problemBody(409, "fact_retired", "d", retired), exitConflict, []string{"was retired by ana", "Nothing was saved"}},
+		{nil, problemBody(409, "fact_deleted", "This fact was deleted, so nothing was saved. To restore it, send POST /v1/x.", ""), exitConflict,
+			[]string{"so nothing was saved. To restore it: factbed restore-deleted " + northwind}},
+		{nil, problemBody(409, "fact_deleted", "This fact was deleted. Its name is free again within the hour.", ""), exitConflict, []string{"free again within the hour"}},
 		{nil, problemBody(404, "not_found", "There is no doc named customer.northwind.", ""), exitNotFound,
 			[]string{"There is no doc", "factbed create-doc customer.northwind"}},
 		{[]string{"--if-version", "2"}, problemBody(404, "not_found", "No fact. To create it, send the PUT without If-Match.", ""), exitNotFound,
@@ -258,6 +262,61 @@ func TestSetRefused(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.errs), &got); err != nil || r.code != exitConflict || got.Code != "version_required" || got.Current.Version != 4 {
 		t.Errorf("got %d, %s", r.code, r.errs)
 	}
+}
+
+const deleted = `{"name":"a.b#c","deleted_by":"ana","deleted_at":"2026-12-29T19:30:00Z","restorable_until":"2027-01-05T19:30:00Z"}`
+
+func TestDelete(t *testing.T) {
+	r := run(t, []string{"delete", "a.b#c", "--if-version", "4"}, nil, answer{status: 200, body: deleted})
+	r.check(t, exitOK, "✓ Deleted. Until 2027-01-05 19:30 UTC you can restore it: factbed restore-deleted a.b#c\n")
+	if want := (request{"DELETE", "/v1/facts/a.b%23c", "4", ""}); r.sent[0] != want {
+		t.Errorf("sent %+v, want %+v", r.sent[0], want)
+	}
+	r = run(t, []string{"delete", "a.b#c", "--if-version=4", "--json"}, nil, answer{status: 200, body: deleted})
+	if r.code != exitOK || !strings.Contains(r.out, `"restorable_until": "2027-01-05T19:30:00Z"`) || r.errs != "" {
+		t.Errorf("got %d, %s, %s", r.code, r.out, r.errs)
+	}
+
+	for _, test := range []struct {
+		args   []string
+		answer answer
+		code   int
+		says   []string
+	}{
+		{nil, problemBody(428, "version_required", "d", renewal), exitConflict,
+			[]string{"needs the version you read, so nothing was deleted", "2027-03-01", "v4 · CRM note", "To delete it with all its versions, run this again with --if-version 4."}},
+		{[]string{"--if-version", "2"}, problemBody(409, "version_conflict", "d", renewal), exitConflict,
+			[]string{"isn't at the version you gave, so nothing was deleted", "2027-03-01", "--if-version 4"}},
+		{[]string{"--if-version", "2"}, problemBody(404, "not_found", "The doc a.b has no fact named c.", ""), exitNotFound, []string{"has no fact named c"}},
+	} {
+		run(t, append([]string{"delete", northwind}, test.args...), nil, test.answer).check(t, test.code, "", test.says...)
+	}
+	r = run(t, []string{"delete", northwind, "--json"}, nil, problemBody(428, "version_required", "d", renewal))
+	var got struct {
+		Code    string
+		Current fact
+	}
+	if err := json.Unmarshal([]byte(r.errs), &got); err != nil || r.code != exitConflict || got.Code != "version_required" || got.Current.Version != 4 {
+		t.Errorf("got %d, %s", r.code, r.errs)
+	}
+}
+
+func TestRestoreDeleted(t *testing.T) {
+	r := run(t, []string{"restore-deleted", northwind}, nil, answer{status: 200, body: renewal})
+	r.check(t, exitOK, "✓ Restored, at v4\n")
+	if want := (request{"POST", "/v1/facts/customer.northwind%23renewal_date/restore-deleted", "", ""}); r.sent[0] != want {
+		t.Errorf("sent %+v, want %+v", r.sent[0], want)
+	}
+	run(t, []string{"restore-deleted", "a.b#c"}, nil, answer{status: 200, body: retired}).
+		check(t, exitOK, "✓ Restored, at v2. It is a retired fact, as it was before\n")
+	r = run(t, []string{"restore-deleted", "a.b#c", "--json"}, nil, answer{status: 200, body: retired})
+	if r.code != exitOK || !strings.Contains(r.out, `"status": "retired"`) {
+		t.Errorf("got %d, %s", r.code, r.out)
+	}
+	run(t, []string{"restore-deleted", "a.b#c"}, nil, problemBody(404, "not_found", "There is no such fact to restore.", "")).
+		check(t, exitNotFound, "", "no such fact to restore")
+	run(t, []string{"restore-deleted", "a.b#c"}, nil, problemBody(409, "plan_limit", "This workspace is full.", "")).
+		check(t, exitError, "", "This workspace is full.")
 }
 
 func TestSearch(t *testing.T) {
@@ -370,7 +429,7 @@ func TestFailuresAsJSON(t *testing.T) {
 func TestAnswersFromSomethingElse(t *testing.T) {
 	for _, args := range [][]string{
 		{"search", "x"}, {"docs"}, {"get", "a#b"}, {"set", "a#b", "v", "--source", "s"},
-		{"create-doc", "a.b", "--title", "T", "--description", "D"},
+		{"create-doc", "a.b", "--title", "T", "--description", "D"}, {"delete", "a#b", "--if-version", "1"}, {"restore-deleted", "a#b"},
 	} {
 		for _, body := range []string{"<html>login</html>", "{}", "null"} {
 			run(t, args, nil, answer{status: 200, body: body}).check(t, exitError, "", "can't read")

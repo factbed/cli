@@ -46,6 +46,13 @@ To change one, give the version you read. If someone changed it since, nothing i
 factbed set customer.northwind#renewal_date 2027-06-01 --if-version 1 --source "Contract" --dated 2026-12-01
 ```
 
+To delete a fact that should never have been saved, such as someone's address, give its version too. All its versions go with it. You can restore it for 7 days, and then it is gone for good:
+
+```bash
+factbed delete customer.northwind#home_address --if-version 2
+factbed restore-deleted customer.northwind#home_address
+```
+
 `factbed set --help` has the rest, and so does every other command.
 
 ## In scripts
@@ -70,7 +77,7 @@ A mistake in the command is `invalid_input`, and a missing key is `unauthorized`
 | 1 | The network or the server failed, it is calling too fast, or the output couldn't be written |
 | 2 | The command, or a value in it, can't be right |
 | 3 | There is no such doc or fact, or the fact was retired |
-| 4 | Nothing was saved, because of what is there: a fact at another version, a retired fact, or a doc with that name |
+| 4 | Nothing was saved or deleted, because of what is there: a fact at another version, a retired or deleted fact, or a doc with that name |
 | 5 | There is no API key, or it doesn't work |
 
 If the API says it is called too fast, the command waits as long as it asks, up to 30 seconds at a time, and tries again up to three times.

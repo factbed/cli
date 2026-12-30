@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -108,12 +109,7 @@ func set(ctx context.Context, c *call) error {
 		filled(f, "dated", &body.Dated)
 		filled(f, "kind", &body.Kind)
 		f.Var(&list, "item", "")
-		f.Func("if-version", "", func(s string) error {
-			if _, err := fmt.Sscanf(s, "%d", &version); err != nil || fmt.Sprint(version) != s || version < 1 {
-				return errors.New("it must be a version number, such as 3")
-			}
-			return nil
-		})
+		ifVersion(f, &version)
 	})
 	if err != nil {
 		return err
@@ -173,6 +169,16 @@ func set(ctx context.Context, c *call) error {
 	return nil
 }
 
+// ifVersion defines the flag for the version that was read.
+func ifVersion(f *flag.FlagSet, to *int) {
+	f.Func("if-version", "", func(s string) error {
+		if _, err := fmt.Sscanf(s, "%d", to); err != nil || fmt.Sprint(*to) != s || *to < 1 {
+			return errors.New("it must be a version number, such as 3")
+		}
+		return nil
+	})
+}
+
 // readInput reads all of in, unless ctx ends first: main catches Ctrl-C, so
 // nothing else would stop a read that waits for someone to type.
 func readInput(ctx context.Context, in io.Reader) ([]byte, error) {
@@ -222,14 +228,139 @@ func (c *call) explainSet(err error, name, kind string) error {
 		if p.Code == "fact_retired" {
 			return &failure{exitConflict, p.Code, retiredText(f) + " Nothing was saved. It has to be restored before it can change."}
 		}
-		why := "This fact already exists"
 		if p.Code == "version_conflict" {
-			why = "This fact isn't at the version you gave"
+			return saysNow(p.Code, "This fact isn't at the version you gave, so nothing was saved.", "replace that", f)
 		}
-		return &failure{exitConflict, p.Code, fmt.Sprintf("%s, so nothing was saved. It says now:\n\n%s\n%s\n\nTo replace that, run this again with --if-version %d.",
-			why, indent(clean(f.Text)), indent(details(f)), f.Version)}
+		return saysNow(p.Code, "This fact already exists, so nothing was saved.", "replace that", f)
+	case "fact_deleted":
+		// What the API says of restoring it is for a program
+		if why, _, found := strings.Cut(p.Detail, " To restore it, "); found {
+			return &failure{exitConflict, p.Code, fmt.Sprintf("%s To restore it: factbed restore-deleted %s", why, name)}
+		}
 	}
 	return err
+}
+
+// saysNow is for a change that was refused because of the fact's version. to is
+// what running it again with the current one would do.
+func saysNow(code, why, to string, f fact) error {
+	return &failure{exitConflict, code, fmt.Sprintf("%s It says now:\n\n%s\n%s\n\nTo %s, run this again with --if-version %d.",
+		why, indent(clean(f.Text)), indent(details(f)), to, f.Version)}
+}
+
+const deleteUsage = `Delete a fact, with all its versions.
+
+Usage:
+  factbed delete DOC#FACT --if-version N [--json]
+
+This is for what should never have been saved, such as personal details, a
+secret or a mistake. Nobody can read the fact from then on. For 7 days it can be
+restored (see factbed restore-deleted), and then it is gone for good. A fact that
+was true and no longer applies can be retired in the dashboard instead, which
+keeps its history.
+
+Give the version you read, so that you don't delete what you haven't seen.
+Without it, or if the fact has changed since, this shows what the fact says now,
+deletes nothing, and the exit code is 4:
+
+  factbed delete customer.northwind#home_address --if-version 2
+
+Deleting a deleted fact changes nothing.
+`
+
+func deleteFact(ctx context.Context, c *call) error {
+	var version int
+	args, err := c.parse(func(f *flag.FlagSet) { ifVersion(f, &version) })
+	if err != nil {
+		return err
+	}
+	name, err := factName(args, 1, "factbed delete customer.northwind#home_address --if-version 2")
+	if err != nil {
+		return err
+	}
+	api, err := newClient(c.Env)
+	if err != nil {
+		return err
+	}
+	answer, err := api.call(ctx, http.MethodDelete, factPath(name), nil, version)
+	if err != nil {
+		return c.explainDelete(err)
+	}
+	var deleted struct {
+		Name            string    `json:"name"`
+		RestorableUntil time.Time `json:"restorable_until"`
+	}
+	if json.Unmarshal(answer, &deleted) != nil || deleted.Name == "" || deleted.RestorableUntil.IsZero() {
+		return errUnreadable
+	}
+	if c.json {
+		c.print(c.Stdout, answer)
+		return nil
+	}
+	c.line(c.green("✓") + " Deleted. Until " + deleted.RestorableUntil.UTC().Format("2006-01-02 15:04 UTC") + " you can restore it: factbed restore-deleted " + clean(deleted.Name))
+	return nil
+}
+
+// explainDelete puts a refused deletion in terms of the flags.
+func (c *call) explainDelete(err error) error {
+	var p *problem
+	if c.json || !errors.As(err, &p) || p.Code != "version_conflict" && p.Code != "version_required" {
+		return err
+	}
+	f, bad := readFact(p.Current)
+	if bad != nil {
+		return err
+	}
+	why := "Deleting a fact needs the version you read, so nothing was deleted."
+	if p.Code == "version_conflict" {
+		why = "This fact isn't at the version you gave, so nothing was deleted."
+	}
+	return saysNow(p.Code, why, "delete it with all its versions", f)
+}
+
+const restoreDeletedUsage = `Restore a deleted fact.
+
+Usage:
+  factbed restore-deleted DOC#FACT [--json]
+
+  factbed restore-deleted customer.northwind#home_address
+
+This works for 7 days after the fact was deleted, whoever did it. It comes back
+as it was, with all its versions. A fact that was retired is retired again.
+Restoring a fact that isn't deleted changes nothing.
+`
+
+func restoreDeleted(ctx context.Context, c *call) error {
+	args, err := c.parse(nil)
+	if err != nil {
+		return err
+	}
+	name, err := factName(args, 1, "factbed restore-deleted customer.northwind#home_address")
+	if err != nil {
+		return err
+	}
+	api, err := newClient(c.Env)
+	if err != nil {
+		return err
+	}
+	answer, err := api.call(ctx, http.MethodPost, factPath(name)+"/restore-deleted", nil, 0)
+	if err != nil {
+		return err
+	}
+	f, err := readFact(answer)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.print(c.Stdout, answer)
+		return nil
+	}
+	text := fmt.Sprintf(" Restored, at v%d", f.Version)
+	if f.Status == "retired" {
+		text += ". It is a retired fact, as it was before"
+	}
+	c.line(c.green("✓") + text)
+	return nil
 }
 
 const searchUsage = `Find facts by their words.
