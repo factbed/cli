@@ -17,7 +17,7 @@ const (
 	exitError    = 1 // the network, the server, or anything without a code of its own
 	exitUsage    = 2 // the command or a value in it can't be right
 	exitNotFound = 3 // no such doc or fact, or the fact is retired
-	exitConflict = 4 // nothing was saved, because of what is there already
+	exitConflict = 4 // nothing was saved or deleted, because of what is there already
 	exitAuth     = 5 // no key, or one that doesn't work
 )
 
@@ -80,12 +80,14 @@ func usageError(format string, args ...any) error {
 const usage = `Factbed: the facts your team and its agents rely on.
 
 Usage:
-  factbed get DOC#FACT           read a fact
-  factbed set DOC#FACT VALUE     write a fact, with --source
-  factbed search WORDS           find facts by their words
-  factbed docs [DOC]             list the docs, or the facts in one
-  factbed create-doc DOC         create a doc, with --title and --description
-  factbed version                show the version
+  factbed get DOC#FACT              read a fact
+  factbed set DOC#FACT VALUE        write a fact, with --source
+  factbed search WORDS              find facts by their words
+  factbed docs [DOC]                list the docs, or the facts in one
+  factbed create-doc DOC            create a doc, with --title and --description
+  factbed delete DOC#FACT           delete a fact, with --if-version
+  factbed restore-deleted DOC#FACT  restore a deleted fact, for 7 days
+  factbed version                   show the version
 
 Every command has its own help, such as factbed set --help.
 All of them take --json, for scripts.
@@ -100,11 +102,13 @@ type command struct {
 }
 
 var commands = map[string]command{
-	"get":        {getUsage, get},
-	"set":        {setUsage, set},
-	"search":     {searchUsage, search},
-	"docs":       {docsUsage, docs},
-	"create-doc": {createDocUsage, createDoc},
+	"get":             {getUsage, get},
+	"set":             {setUsage, set},
+	"search":          {searchUsage, search},
+	"docs":            {docsUsage, docs},
+	"create-doc":      {createDocUsage, createDoc},
+	"delete":          {deleteUsage, deleteFact},
+	"restore-deleted": {restoreDeletedUsage, restoreDeleted},
 }
 
 // Run runs the command in args, which don't have the program's name, and

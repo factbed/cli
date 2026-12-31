@@ -117,7 +117,7 @@ func exitCode(code string) int {
 		return exitUsage
 	case "not_found":
 		return exitNotFound
-	case "version_conflict", "version_required", "fact_retired", "already_exists":
+	case "version_conflict", "version_required", "fact_retired", "fact_deleted", "already_exists":
 		return exitConflict
 	case "unauthorized":
 		return exitAuth
